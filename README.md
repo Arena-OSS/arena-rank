@@ -72,7 +72,35 @@ print(leaderboard.to_markdown(index=False))
 | gemini-2.5-flash                    |   1061.26 |        1055.31 |        1067.22 |    9.21695  |
 ```
 
-See the [examples](examples/) folder for notebooks with more advanced examples, covering techniques such as the style-controlled leaderboard on [Arena](examples/lmarena.ipynb), analysis of voter patterns on the [PRISM](examples/prism.ipynb) dataset, and analysis of [sports](examples/nba.ipynb) and [video game competitions](examples/melee.ipynb) using the Bradley-Terry methodology.
+See the [examples](examples/) folder for notebooks with more advanced examples, covering techniques such as the style-controlled leaderboard on [Arena](examples/lmarena.ipynb), analysis of voter patterns on the [PRISM](examples/prism.ipynb) dataset, and analysis of [sports](examples/nba.ipynb) and [video game competitions](examples/melee.ipynb) using the Bradley-Terry methodology. The [Agent Arena notebook](examples/agent_arena.ipynb) computes the Agent Arena Index on the Agent Arena open data release and compares it with the production agent leaderboard.
+
+### Agent leaderboards
+
+Agent sessions are scored from signals that label observations inside each session (a task the user confirmed or rejected, a tool operation that failed or did not) rather than from head-to-head votes. An agent is a configuration of components, such as an orchestrator model and a harness, drawn at random for every session. For each signal, `agent_index` fits a factorial regression of the observations on day effects, a main effect per component choice and penalized interactions between components (the penalty chosen per signal by restricted maximum likelihood), puts the main effects on an index scale (one point is 1/1000 of the signal's standard deviation in the first computation, held fixed after that) with session-clustered confidence intervals, and averages the signals into the Agent Arena Index. The [module docstring](arena_rank/models/agent_index.py) gives the model, the anchoring that keeps scores comparable from one computation to the next, and the standard errors.
+
+```python
+import pandas as pd
+from arena_rank.models.agent_index import agent_leaderboard, index_scores, release_observations
+
+# the `outcomes` and `sessions` configs of the Agent Arena open data release
+observations = release_observations(pd.read_parquet("outcomes.parquet"), pd.read_parquet("sessions.parquet"))
+board = agent_leaderboard(observations)
+print(board.index.table.head(10).to_markdown())                       # Agent Arena Index
+print(board.indexes["tool_use"].table.head(10).to_markdown())         # Tool Use Index
+print(board.signals["steerability"].table.head(10).to_markdown())     # one signal
+```
+
+With more than one component, pass their columns. Each signal's fit then holds main effects per component and their interactions, and the same functions score a component or whole configurations:
+
+```python
+board = agent_leaderboard(observations, components=("model", "harness"), by="harness")
+fit = board.fits["task_outcome_explicit"]
+print(index_scores(fit, "model").table)                # orchestrator models
+print(index_scores(fit).table)                         # model x harness configurations
+print(fit.effects("model", "harness"))                 # interactions, in the units of the signal
+```
+
+`agent_leaderboard(observations, previous=earlier_board)` anchors a computation to an earlier one.
 
 ## Contributing
 We welcome and encourage contributions. To develop Arena-Rank, make sure to install the development dependencies and the git pre-commit hooks.

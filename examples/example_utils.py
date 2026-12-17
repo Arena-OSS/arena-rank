@@ -1,6 +1,11 @@
 """Util functions for the example notebooks"""
 
+import sys
+from pathlib import Path
 from typing import List, Tuple
+
+# Run the examples against the arena_rank in this checkout, not an older installed copy.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import matplotlib.lines as mlines
 import matplotlib.pyplot as plt
@@ -587,3 +592,142 @@ def plot_prism_results(results, feature_cols, competitors, category_label="Categ
 
     plt.tight_layout()
     return plt
+
+
+### Agent Arena
+def load_agent_release(repo_id, local_dir=None, token=None):
+    """Returns the `sessions` (session_id, date, model) and `outcomes` tables of the Agent Arena open
+    data release, from `local_dir` when given, else downloaded from the Hugging Face dataset `repo_id`."""
+    import os
+
+    from huggingface_hub import snapshot_download
+
+    print(f"Reading {'the local copy ' + local_dir if local_dir else repo_id}")
+    root = local_dir or snapshot_download(
+        repo_id, repo_type="dataset", allow_patterns=["data/sessions/*", "data/outcomes/*"], token=token
+    )
+    sessions = pd.read_parquet(os.path.join(root, "data", "sessions"), columns=["session_id", "date", "model"])
+    outcomes = pd.read_parquet(os.path.join(root, "data", "outcomes"))
+    return sessions, outcomes
+
+
+def small_release_settings(observations, signals, min_observations=10):
+    """Relaxes the production settings for a release too small for them (a few sessions per model).
+
+    A model needs only `min_observations` of a signal, and signals that score fewer than two models are left
+    out. All observations go on one day, since with few sessions some models share no day with the rest.
+    Returns the signals and observations to fit and the `min_coverage` to fit them with."""
+    from dataclasses import replace
+
+    counts = observations.groupby(["signal", "model"]).size()
+    signals = tuple(
+        replace(s, min_observations=min_observations)
+        for s in signals
+        if (counts.get(s.name, pd.Series(dtype=int)) >= min_observations).sum() >= 2
+    )
+    return signals, observations.assign(day=observations["day"].max()), 0.5
+
+
+def load_production_agent_index(category="overall", publish_date=None):
+    """The production Agent Arena Index (`agent_capability`) from `lmarena-ai/leaderboard-dataset`.
+
+    The latest board, or the one published on `publish_date` ("YYYY-MM-DD").
+    """
+    from huggingface_hub import hf_hub_download
+
+    subset = "latest" if publish_date is None else "full"
+    path = hf_hub_download(
+        "lmarena-ai/leaderboard-dataset", f"agent_capability/{subset}-00000-of-00001.parquet", repo_type="dataset"
+    )
+    production = pd.read_parquet(path)
+    production = production[production["category"] == category]
+    if publish_date is not None:
+        production = production[production["leaderboard_publish_date"].astype(str) == publish_date]
+        if production.empty:
+            raise ValueError(f"No Agent board was published on {publish_date}")
+    return production
+
+
+# Release model names the public Agent board lists under another name.
+PRODUCTION_NAMES = {"Ergo 1.0": "Ergo"}
+
+
+def join_production(board, production):
+    """Release scores next to production's for the models in both, matching names case-insensitively.
+
+    Prints the release models the public board does not list (other effort settings of a model are
+    other models there).
+    """
+    names = board.index.map(lambda name: PRODUCTION_NAMES.get(name, name)).str.lower()
+    release = board[["score", "ci_lower", "ci_upper"]].set_index(names)
+    prod = production.set_index(production["model_name"].str.lower())
+    prod = prod[["model_name", "index_score", "index_score_ci_lower", "index_score_ci_upper"]]
+    missing = board.index[~names.isin(prod.index)]
+    if len(missing):
+        print(f"Not on the public Agent board ({len(missing)}): {', '.join(sorted(missing))}")
+    return release.join(prod, how="inner").set_index("model_name").sort_values("index_score", ascending=False)
+
+
+def anchor_to_production(both):
+    """Moves the release scores to production's level, as production anchors a new computation.
+
+    A single computation puts the mean of its models at 1000; production carries its level over from
+    earlier computations. Treating production as the previous computation, the models in both keep
+    their mean production score: every release score and interval moves by the same offset.
+    Production's anchors also need the median number of sessions, which leaves out thinly sampled
+    models; the release samples every model about equally, so all models in both are anchors. The
+    scale (1000 / sigma) is the release's own, so the spread can still differ.
+
+    Args:
+        both: `join_production`'s table.
+    """
+    offset = both["index_score"].mean() - both["score"].mean()
+    print(f"Offset {offset:+.1f}: the {len(both)} models in both keep their mean production score")
+    return both.assign(**{c: both[c] + offset for c in ("score", "ci_lower", "ci_upper")})
+
+
+def plot_vs_production(both, n_labels=10):
+    """Scatter of release against production scores with 95% intervals, labeling the outermost models.
+
+    Both axes cover the same range, so the dashed x = y line is the diagonal.
+    """
+    pearson = both["score"].corr(both["index_score"])
+    spearman = both["score"].corr(both["index_score"], method="spearman")
+    mean_abs = (both["score"] - both["index_score"]).abs().mean()
+    fig, ax = plt.subplots(figsize=(8, 8))
+    ax.errorbar(
+        both["index_score"],
+        both["score"],
+        xerr=[both["index_score"] - both["index_score_ci_lower"], both["index_score_ci_upper"] - both["index_score"]],
+        yerr=[both["score"] - both["ci_lower"], both["ci_upper"] - both["score"]],
+        fmt="o",
+        color="#2a6fdb",
+        ecolor="#2a6fdb40",
+        elinewidth=1,
+    )
+    z = (both[["index_score", "score"]] - both[["index_score", "score"]].mean()) / both[["index_score", "score"]].std()
+    for name in (z**2).sum(axis=1).nlargest(n_labels).index:
+        ax.annotate(
+            name,
+            (both.at[name, "index_score"], both.at[name, "score"]),
+            fontsize=8,
+            xytext=(5, 4),
+            textcoords="offset points",
+        )
+    values = both[["index_score", "score"]].to_numpy()
+    pad = 0.05 * (values.max() - values.min())
+    lo, hi = values.min() - pad, values.max() + pad
+    ax.plot([lo, hi], [lo, hi], color="#888888", linewidth=1, linestyle="--", label="x = y")
+    ax.set_xlim(lo, hi)
+    ax.set_ylim(lo, hi)
+    ax.set_aspect("equal")
+    ax.legend(loc="lower right")
+    ax.set_xlabel("Production Agent Arena Index")
+    ax.set_ylabel("Agent Arena Index on the open data release")
+    ax.set_title(
+        f"{len(both)} models in both: Pearson r = {pearson:.2f}, Spearman rho = {spearman:.2f}, "
+        f"mean |difference| = {mean_abs:.0f}"
+    )
+    ax.grid(alpha=0.3)
+    plt.tight_layout()
+    plt.show()
